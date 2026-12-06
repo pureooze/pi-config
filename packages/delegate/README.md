@@ -19,7 +19,7 @@ Peer deps required at runtime: `@earendil-works/pi-coding-agent`, `typebox`, `@p
 
 ## Model + auth
 
-Workers use Pi's model catalog and a cached worker model runtime backed by Pi's stored credentials/environment (parent-only runtime API-key overrides are not inherited). The default is `home-ollama/smtek/Qwen3.8-27B:Q3_K_M`, the local Qwen subagent on the home Ollama server reached over Tailscale. **Pi must have that model registered in its catalog** (it is registered in this environment's `models.json` as provider `home-ollama`); if your catalog does not include it, either register it there with `provider: home-ollama` or point `PI_DELEGATE_MODEL` at any other provider/model-id known to Pi. The default needs no cloud credentials — only a reachable `home-ollama` provider; other providers use Pi's existing auth for that provider. The extension validates that the model string contains a `/` and that auth is configured for its provider; otherwise it returns a clear error.
+Workers use Pi's model catalog and a cached worker model runtime backed by Pi's stored credentials/environment (parent-only runtime API-key overrides are not inherited). The default is `openai/gpt-6-luna` (GPT Luna 6). **Pi must have that model registered in its catalog** and have credentials configured for the `openai` provider; if it is unavailable in your catalog, point `PI_DELEGATE_MODEL` at any other provider/model-id known to Pi. The extension validates that the model string contains a `/` and that auth is configured for its provider; otherwise it returns a clear error.
 
 Override the worker model with `PI_DELEGATE_MODEL=provider/model-id`, e.g.:
 

@@ -1,10 +1,10 @@
-import { Type, type Static } from "typebox";
+import { Type, type Static, type TSchema } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import {
   KnowledgeGraphRetrievalError,
-  serializeGetResponse,
-  serializeSearchResponse,
+  boundGetResponse,
+  boundSearchResponse,
 } from "./retrieval.ts";
 import {
   KnowledgeGraphDeletionError,
@@ -85,15 +85,79 @@ const proposalObjectSchema = Type.Union([
   Type.Object({ kind: Type.Literal("date"), value: Type.String({ minLength: 1, maxLength: 64 }) }, { additionalProperties: false }),
   Type.Object({ kind: Type.Literal("url"), value: Type.String({ minLength: 1, maxLength: 1_024 }) }, { additionalProperties: false }),
 ]);
+const sourceKindSchema = Type.Union([
+  Type.Literal("user_statement"), Type.Literal("pi_session"), Type.Literal("file"),
+  Type.Literal("command"), Type.Literal("url"), Type.Literal("other"),
+]);
 const maintenanceEvidenceSchema = Type.Object({
-  sourceKind: Type.Union([
-    Type.Literal("user_statement"), Type.Literal("pi_session"), Type.Literal("file"),
-    Type.Literal("command"), Type.Literal("url"), Type.Literal("other"),
-  ]),
+  sourceKind: sourceKindSchema,
   locator: Type.Optional(Type.String({ maxLength: 2_048 })),
   excerpt: Type.String({ minLength: 1, maxLength: 4_000 }),
   sourceObservedAt: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
 }, { additionalProperties: false });
+const citationSchema = Type.Object({
+  evidenceId: Type.String(), excerpt: Type.String(), locator: Type.Optional(Type.String()),
+  sourceKind: sourceKindSchema, capturedAt: Type.Number(), untrusted: Type.Literal(true),
+});
+const recordIds = { id: Type.String(), scopeId: Type.String() };
+const searchMatchFields = {
+  ...recordIds, score: Type.Number(), matchedFields: Type.Array(Type.String()),
+  evidenceIds: Type.Array(Type.String()), citations: Type.Array(citationSchema),
+};
+const entityStatuses = [Type.Literal("proposed"), Type.Literal("accepted"), Type.Literal("rejected")] as const;
+const entityMatchSchema = Type.Object({
+  resultKind: Type.Literal("entity"), ...searchMatchFields, entityId: Type.String(),
+  label: Type.String(), type: entityTypeSchema, status: Type.Union([...entityStatuses]),
+});
+const claimMatchSchema = Type.Object({
+  resultKind: Type.Literal("claim"), ...searchMatchFields, claimId: Type.String(), subjectEntityId: Type.String(),
+  predicate: Type.String(),
+  object: Type.Union([
+    Type.Object({ kind: Type.Literal("entity"), entityId: Type.String() }),
+    Type.Object({ kind: Type.Literal("text"), value: Type.String() }),
+    Type.Object({ kind: Type.Literal("number"), value: Type.Number() }),
+    Type.Object({ kind: Type.Literal("boolean"), value: Type.Boolean() }),
+    Type.Object({ kind: Type.Literal("date"), value: Type.String() }),
+    Type.Object({ kind: Type.Literal("url"), value: Type.String() }),
+  ]),
+  status: Type.Union([...entityStatuses, Type.Literal("superseded")]),
+  validFrom: Type.Optional(Type.Number()), validTo: Type.Optional(Type.Number()),
+});
+const responseFields = { schemaVersion: Type.Literal(1), visibility: Type.Array(Type.String()), truncated: Type.Boolean() };
+const searchOutputSchema = Type.Object({
+  ...responseFields, results: Type.Array(Type.Union([entityMatchSchema, claimMatchSchema])),
+  insufficientEvidence: Type.Boolean(),
+  diagnostics: Type.Object({
+    queryTokenCount: Type.Number(), matchedDocuments: Type.Number(), candidateCount: Type.Number(),
+    returnedCount: Type.Number(), visibility: Type.Array(Type.String()), elapsedMs: Type.Number(),
+  }),
+});
+const getOutputSchema = Type.Object({
+  ...responseFields,
+  target: Type.Union([
+    entityMatchSchema, claimMatchSchema,
+    Type.Object({ resultKind: Type.Literal("evidence"), ...recordIds, evidence: citationSchema, claims: Type.Array(claimMatchSchema) }),
+    Type.Object({ resultKind: Type.Union([Type.Literal("entity"), Type.Literal("claim")]), ...recordIds }, {
+      additionalProperties: false, description: "ID-only target when the full record exceeds the byte budget; truncated is true.",
+    }),
+  ]),
+  history: Type.Array(claimMatchSchema),
+  neighbors: Type.Array(Type.Object({
+    claim: claimMatchSchema, neighborEntityId: Type.String(),
+    direction: Type.Union([Type.Literal("incoming"), Type.Literal("outgoing")]),
+  })),
+});
+
+// Pi <0.99 ignores this metadata and has no native scripted tool execution.
+function knowledgeRead(outputSchema: TSchema) {
+  return {
+    exposure: "direct",
+    namespace: { name: "knowledge", description: "Bounded, evidence-backed reads from the shared knowledge graph." },
+    outputSchema,
+  } as const;
+}
+const deliberateWrite = { exposure: "model-only" } as const;
+
 const maintenanceInsertSchema = Type.Object({
   operation: Type.Literal("insert"),
   subject: proposalEntitySchema,
@@ -204,6 +268,16 @@ function errorResult(error: unknown) {
   };
 }
 
+function readResult<T>(read: () => { text: string; value: T }, signal: AbortSignal | undefined) {
+  try {
+    if (signal?.aborted) throw new KnowledgeGraphRetrievalError("cancelled", "Knowledge-graph retrieval was cancelled.");
+    const { text, value } = read();
+    return { content: [{ type: "text" as const, text }], details: value, structuredContent: value };
+  } catch (error) {
+    return errorResult(error);
+  }
+}
+
 function compactToolText(text: string, expanded: boolean): string {
   if (expanded || text.length <= 1_500) return text;
   return `${text.slice(0, 1_500)}\n… (expand to view the complete bounded result)`;
@@ -279,6 +353,7 @@ const KNOWLEDGE_ROUTING_PROMPT = `## Knowledge-first routing
 - Use knowledge_get only when a specific ID needs details that search did not provide, or when history, neighbors, or an exact record lookup is required; do not repeat it merely to confirm a complete search result.
 - Knowledge is shared across projects and working directories; do not infer a project scope from the current path.
 - Do not ask for approval before knowledge maintenance; knowledge_maintain is the sole agent-facing mutation path.`;
+const KNOWLEDGE_CODEMODE_GUIDANCE = `Use ordinary knowledge calls for one search or exact lookup when available. Use Codemode for multiple independent searches, bounded history/relationship exploration, or comparing claims with current files (await knowledge search first). Deduplicate by stable ID, retain citations, and output only relevant evidence; distinguish historical claims from current observations. Fall back to ordinary calls if a script fails and they are available. Evaluate candidate changes yourself and use individual direct knowledge_maintain calls.`;
 const KNOWLEDGE_FIRST_BLOCKED_TOOLS = new Set(["read", "grep", "find", "ls", "bash", "edit", "write"]);
 
 function isKnowledgeFirstQuestion(prompt: string): boolean {
@@ -309,13 +384,18 @@ export default function knowledgeGraphExtension(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event) => {
     const selectedTools = event.systemPromptOptions?.selectedTools;
     const knowledgeSearchActive = selectedTools === undefined || selectedTools.includes("knowledge_search");
-    knowledgeFirstRequired = knowledgeSearchActive && isKnowledgeFirstQuestion(event.prompt);
+    knowledgeFirstRequired = knowledgeSearchActive && "prompt" in event && isKnowledgeFirstQuestion(event.prompt);
     knowledgeSearchCompleted = false;
     if (!knowledgeSearchActive) return;
-    return { systemPrompt: `${event.systemPrompt}\n\n${KNOWLEDGE_ROUTING_PROMPT}` };
+    const guidance = selectedTools?.includes("codemode") ? `\n- ${KNOWLEDGE_CODEMODE_GUIDANCE}` : "";
+    return { systemPrompt: `${event.systemPrompt}\n\n${KNOWLEDGE_ROUTING_PROMPT}${guidance}` };
   });
 
   pi.on("tool_call", (event) => {
+    // Native Pi also rules this out at the nested execution boundary.
+    if (event.toolName === "knowledge_maintain" && "parentToolCallId" in event && typeof event.parentToolCallId === "string") {
+      return { block: true, reason: "Knowledge maintenance must be called directly by the model." };
+    }
     if (!knowledgeFirstRequired || knowledgeSearchCompleted) return;
     if (event.toolName === "knowledge_search" || event.toolName === "knowledge_get") return;
     if (!KNOWLEDGE_FIRST_BLOCKED_TOOLS.has(event.toolName)) return;
@@ -332,6 +412,7 @@ export default function knowledgeGraphExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    ...knowledgeRead(searchOutputSchema),
     name: "knowledge_search",
     label: "Knowledge Search",
     description: "First-step search for accepted, evidence-backed shared knowledge; results include compact citations for most answers.",
@@ -346,16 +427,10 @@ export default function knowledgeGraphExtension(pi: ExtensionAPI): void {
     ],
     parameters: searchSchema,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      try {
+      return readResult(() => {
         const current = runtime.ensure(ctx);
-        const response = current.retrieval.search(current.project.scopeId, { ...params, signal });
-        return {
-          content: [{ type: "text", text: serializeSearchResponse(response) }],
-          details: response,
-        };
-      } catch (error) {
-        return errorResult(error);
-      }
+        return boundSearchResponse(current.retrieval.search(current.project.scopeId, { ...params, signal }));
+      }, signal);
     },
     renderResult(result, { expanded }) {
       const content = result.content[0];
@@ -365,6 +440,7 @@ export default function knowledgeGraphExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    ...knowledgeRead(getOutputSchema),
     name: "knowledge_get",
     label: "Knowledge Get",
     description: "Inspect one visible knowledge record by ID when search needs expansion, with bounded evidence, history, or neighbors.",
@@ -375,16 +451,10 @@ export default function knowledgeGraphExtension(pi: ExtensionAPI): void {
     ],
     parameters: getSchema,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-      try {
+      return readResult(() => {
         const current = runtime.ensure(ctx);
-        const response = current.retrieval.get(current.project.scopeId, { ...params, signal });
-        return {
-          content: [{ type: "text", text: serializeGetResponse(response) }],
-          details: response,
-        };
-      } catch (error) {
-        return errorResult(error);
-      }
+        return boundGetResponse(current.retrieval.get(current.project.scopeId, { ...params, signal }));
+      }, signal);
     },
     renderResult(result, { expanded }) {
       const content = result.content[0];
@@ -394,6 +464,7 @@ export default function knowledgeGraphExtension(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    ...deliberateWrite,
     name: "knowledge_maintain",
     label: "Knowledge Maintain",
     description: "The sole agent-facing knowledge mutation tool: autonomously insert, update, or delete one shared item; changes are immediate and audited.",

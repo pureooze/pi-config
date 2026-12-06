@@ -20,14 +20,14 @@ export interface SearchRequest {
   readonly signal?: AbortSignal;
 }
 
-export interface EvidenceCitation {
+export type EvidenceCitation = {
   readonly evidenceId: string;
   readonly excerpt: string;
-  readonly locator: string | undefined;
+  readonly locator?: string;
   readonly sourceKind: EvidenceRecord["sourceKind"];
   readonly capturedAt: number;
   readonly untrusted: true;
-}
+};
 
 export interface EntityResolutionMatch {
   readonly entityId: string;
@@ -42,7 +42,7 @@ export interface EntityResolutionResponse {
   readonly ambiguous: boolean;
 }
 
-export interface EntitySearchResult {
+export type EntitySearchResult = {
   readonly resultKind: "entity";
   readonly id: string;
   readonly scopeId: string;
@@ -54,9 +54,9 @@ export interface EntitySearchResult {
   readonly matchedFields: readonly string[];
   readonly evidenceIds: readonly string[];
   readonly citations: readonly EvidenceCitation[];
-}
+};
 
-export interface ClaimSearchResult {
+export type ClaimSearchResult = {
   readonly resultKind: "claim";
   readonly id: string;
   readonly scopeId: string;
@@ -65,33 +65,33 @@ export interface ClaimSearchResult {
   readonly predicate: string;
   readonly object: ClaimObject;
   readonly status: ClaimStatus;
-  readonly validFrom: number | undefined;
-  readonly validTo: number | undefined;
+  readonly validFrom?: number;
+  readonly validTo?: number;
   readonly score: number;
   readonly matchedFields: readonly string[];
   readonly evidenceIds: readonly string[];
   readonly citations: readonly EvidenceCitation[];
-}
+};
 
 export type SearchResult = EntitySearchResult | ClaimSearchResult;
 
-export interface SearchDiagnostics {
+export type SearchDiagnostics = {
   readonly queryTokenCount: number;
   readonly matchedDocuments: number;
   readonly candidateCount: number;
   readonly returnedCount: number;
   readonly visibility: readonly string[];
   readonly elapsedMs: number;
-}
+};
 
-export interface SearchResponse {
+export type SearchResponse = {
   readonly schemaVersion: 1;
   readonly visibility: readonly string[];
   readonly results: readonly SearchResult[];
   readonly truncated: boolean;
   readonly insufficientEvidence: boolean;
   readonly diagnostics: SearchDiagnostics;
-}
+};
 
 export interface OneHopRequest {
   readonly direction?: "incoming" | "outgoing" | "both";
@@ -102,11 +102,11 @@ export interface OneHopRequest {
   readonly signal?: AbortSignal;
 }
 
-export interface OneHopEdge {
+export type OneHopEdge = {
   readonly claim: ClaimSearchResult;
   readonly neighborEntityId: string;
   readonly direction: "incoming" | "outgoing";
-}
+};
 
 export interface OneHopResponse {
   readonly schemaVersion: 1;
@@ -127,22 +127,27 @@ export interface GetRequest {
   readonly signal?: AbortSignal;
 }
 
-export interface EvidenceGetResult {
+export type EvidenceGetResult = {
   readonly resultKind: "evidence";
   readonly id: string;
   readonly scopeId: string;
   readonly evidence: EvidenceCitation;
   readonly claims: readonly ClaimSearchResult[];
-}
+};
 
-export interface GetResponse {
+export type GetResponse = {
   readonly schemaVersion: 1;
   readonly visibility: readonly string[];
   readonly target: EntitySearchResult | ClaimSearchResult | EvidenceGetResult;
   readonly history: readonly ClaimSearchResult[];
   readonly neighbors: readonly OneHopEdge[];
   readonly truncated: boolean;
-}
+};
+
+// A single large target can exhaust the same byte budget as a whole result list.
+export type BoundedGetResponse = Omit<GetResponse, "target"> & {
+  readonly target: GetResponse["target"] | Pick<EntitySearchResult | ClaimSearchResult, "resultKind" | "id" | "scopeId">;
+};
 
 export type RetrievalErrorCode =
   | "invalid_query"
@@ -254,6 +259,7 @@ export class KnowledgeGraphRetrieval {
   search(scopeId: ScopeId, request: SearchRequest): SearchResponse {
     const startedAt = Date.now();
     const context = this.createContext(scopeId, request);
+    this.checkBudget(context);
     const query = validateQuery(request.query);
     const tokens = tokenizeQuery(query);
     const limit = validateLimit(request.limit);
@@ -385,6 +391,7 @@ export class KnowledgeGraphRetrieval {
       deadlineAt: makeDeadline(request.deadlineMs),
       signal: request.signal,
     };
+    this.checkBudget(context);
 
     if (request.id.startsWith("ent_")) {
       for (const candidateScope of scopeIds) {
@@ -680,8 +687,8 @@ export class KnowledgeGraphRetrieval {
       predicate: claim.predicate,
       object: claim.object,
       status: claim.status,
-      validFrom: claim.validFrom,
-      validTo: claim.validTo,
+      ...(claim.validFrom === undefined ? {} : { validFrom: claim.validFrom }),
+      ...(claim.validTo === undefined ? {} : { validTo: claim.validTo }),
       score,
       matchedFields,
       evidenceIds: citations.map((citation) => citation.evidenceId),
@@ -761,53 +768,43 @@ export class KnowledgeGraphRetrieval {
   }
 }
 
-export function serializeSearchResponse(response: SearchResponse, maximumBytes = 12 * 1024): string {
+const MAX_RESPONSE_BYTES = 12 * 1024;
+
+function validateResponseLimit(maximumBytes: number): void {
   if (!Number.isInteger(maximumBytes) || maximumBytes < 1_024) {
     throw new KnowledgeGraphRetrievalError("invalid_query", "Response byte limit is invalid.");
   }
-  let results = [...response.results];
-  while (true) {
-    const candidate: SearchResponse = {
-      ...response,
-      results,
-      truncated: response.truncated || results.length < response.results.length,
-      diagnostics: { ...response.diagnostics, returnedCount: results.length },
-    };
-    const serialized = JSON.stringify(candidate);
-    if (Buffer.byteLength(serialized, "utf8") <= maximumBytes) return serialized;
-    if (results.length === 0) break;
-    results = results.slice(0, -1);
-  }
-
-  const minimal = JSON.stringify({
-    schemaVersion: 1,
-    visibility: response.visibility,
-    results: [],
-    truncated: true,
-    insufficientEvidence: true,
-  });
-  if (Buffer.byteLength(minimal, "utf8") > maximumBytes) {
-    throw new KnowledgeGraphRetrievalError("storage_error", "Response metadata exceeds the configured byte limit.");
-  }
-  return minimal;
 }
 
-export function serializeGetResponse(response: GetResponse, maximumBytes = 12 * 1024): string {
-  if (!Number.isInteger(maximumBytes) || maximumBytes < 1_024) {
-    throw new KnowledgeGraphRetrievalError("invalid_query", "Response byte limit is invalid.");
+function encodeBounded<T>(value: T, maximumBytes: number): { value: T; text: string } | undefined {
+  const text = JSON.stringify(value);
+  return Buffer.byteLength(text, "utf8") <= maximumBytes ? { value, text } : undefined;
+}
+
+export function boundSearchResponse(response: SearchResponse, maximumBytes = MAX_RESPONSE_BYTES) {
+  validateResponseLimit(maximumBytes);
+  for (let count = response.results.length; count >= 0; count--) {
+    const result = encodeBounded({
+      ...response,
+      results: response.results.slice(0, count),
+      truncated: response.truncated || count < response.results.length,
+      insufficientEvidence: response.insufficientEvidence || count === 0,
+      diagnostics: { ...response.diagnostics, returnedCount: count },
+    }, maximumBytes);
+    if (result) return result;
   }
-  let history = [...response.history];
-  let neighbors = [...response.neighbors];
-  let evidenceClaims = response.target.resultKind === "evidence" ? [...response.target.claims] : undefined;
+  throw new KnowledgeGraphRetrievalError("storage_error", "Response metadata exceeds the configured byte limit.");
+}
+
+export function boundGetResponse(response: GetResponse, maximumBytes = MAX_RESPONSE_BYTES) {
+  validateResponseLimit(maximumBytes);
+  let { target, history, neighbors, truncated } = response;
   while (true) {
-    const target = evidenceClaims === undefined || response.target.resultKind !== "evidence"
-      ? response.target
-      : { ...response.target, claims: evidenceClaims };
-    const candidate: GetResponse = { ...response, target, history, neighbors, truncated: response.truncated || history.length < response.history.length || neighbors.length < response.neighbors.length };
-    const serialized = JSON.stringify(candidate);
-    if (Buffer.byteLength(serialized, "utf8") <= maximumBytes) return serialized;
-    if (evidenceClaims !== undefined && evidenceClaims.length > 0) {
-      evidenceClaims = evidenceClaims.slice(0, -1);
+    const result = encodeBounded<BoundedGetResponse>({ ...response, target, history, neighbors, truncated }, maximumBytes);
+    if (result) return result;
+    truncated = true;
+    if (target.resultKind === "evidence" && target.claims.length > 0) {
+      target = { ...target, claims: target.claims.slice(0, -1) };
     } else if (history.length > 0) {
       history = history.slice(0, -1);
     } else if (neighbors.length > 0) {
@@ -816,20 +813,23 @@ export function serializeGetResponse(response: GetResponse, maximumBytes = 12 * 
       break;
     }
   }
-  const minimal = JSON.stringify({
-    schemaVersion: 1,
-    visibility: response.visibility,
-    target: response.target.resultKind === "evidence"
-      ? { resultKind: "evidence", id: response.target.id, scopeId: response.target.scopeId, evidence: response.target.evidence, claims: [] }
-      : { resultKind: response.target.resultKind, id: response.target.id, scopeId: response.target.scopeId },
-    history: [],
-    neighbors: [],
-    truncated: true,
-  });
-  if (Buffer.byteLength(minimal, "utf8") > maximumBytes) {
-    throw new KnowledgeGraphRetrievalError("storage_error", "Response metadata exceeds the configured byte limit.");
+  if (target.resultKind !== "evidence") {
+    const result = encodeBounded<BoundedGetResponse>({
+      ...response,
+      target: { resultKind: target.resultKind, id: target.id, scopeId: target.scopeId },
+      history, neighbors, truncated,
+    }, maximumBytes);
+    if (result) return result;
   }
-  return minimal;
+  throw new KnowledgeGraphRetrievalError("storage_error", "Response metadata exceeds the configured byte limit.");
+}
+
+export function serializeSearchResponse(response: SearchResponse, maximumBytes = MAX_RESPONSE_BYTES): string {
+  return boundSearchResponse(response, maximumBytes).text;
+}
+
+export function serializeGetResponse(response: GetResponse, maximumBytes = MAX_RESPONSE_BYTES): string {
+  return boundGetResponse(response, maximumBytes).text;
 }
 
 function normalizeLookupQuery(value: unknown): string {
@@ -921,7 +921,7 @@ function toCitation(evidence: EvidenceRecord): EvidenceCitation {
   return {
     evidenceId: evidence.evidenceId,
     excerpt: truncateCodePoints(evidence.excerpt, MAX_EVIDENCE_OUTPUT_LENGTH),
-    locator: evidence.locator,
+    ...(evidence.locator === undefined ? {} : { locator: evidence.locator }),
     sourceKind: evidence.sourceKind,
     capturedAt: evidence.capturedAt,
     untrusted: true,

@@ -3,6 +3,8 @@ import test from "node:test";
 
 const {
   KnowledgeGraphRetrieval,
+  boundGetResponse,
+  boundSearchResponse,
   serializeSearchResponse,
 } = await import("../../packages/knowledge-graph/retrieval.ts");
 const {
@@ -10,6 +12,7 @@ const {
   createCorpusFixture,
   seedCorpusFixture,
 } = await import("../helpers/knowledge-graph-corpus.mjs");
+const { GLOBAL_SCOPE, createKnowledgeGraphFixture, cleanupKnowledgeGraphFixture, fixtureId } = await import("../helpers/knowledge-graph-fixture.mjs");
 
 test("FTS retrieval honors scope, status, aliases, history, and global opt-in", () => {
   const fixture = createCorpusFixture();
@@ -150,10 +153,8 @@ test("FTS search validates bounds and fails closed for cancellation/deadlines", 
     );
     const controller = new AbortController();
     controller.abort();
-    assert.throws(
-      () => retrieval.search(scope, { query: "Atlas", signal: controller.signal }),
-      (error) => error?.code === "cancelled",
-    );
+    assert.throws(() => retrieval.search(scope, { query: "?", signal: controller.signal }), { code: "cancelled" });
+    assert.throws(() => retrieval.get(scope, { id: fixtureId("clm_", 6), signal: controller.signal }), { code: "cancelled" });
     assert.throws(
       () => retrieval.search(scope, { query: "Atlas", deadlineMs: 1 }),
       (error) => error?.code === "deadline_exceeded",
@@ -161,4 +162,68 @@ test("FTS search validates bounds and fails closed for cancellation/deadlines", 
   } finally {
     cleanupCorpusFixture(fixture);
   }
+});
+
+test("bounded snapshots preserve provenance, reachable cycles, and competing decisions across composed reads", async () => {
+  const fixture = createKnowledgeGraphFixture();
+  try {
+    const { repositories: db } = fixture;
+    const scope = GLOBAL_SCOPE;
+    const [api, auth] = ["Atlas API", "Atlas Auth"].map((label) => db.createEntity(scope, { label, type: "service", status: "accepted" }).entityId);
+    const claim = (id, subjectEntityId, predicate, object, validTo) => db.createClaim(scope, {
+      claimId: fixtureId("clm_", id), subjectEntityId, predicate, object, status: "accepted", validTo,
+    }).claimId;
+    const aToB = claim(1, api, "atlas_depends_on", { kind: "entity", entityId: auth });
+    const bToA = claim(2, auth, "atlas_depends_on", { kind: "entity", entityId: api });
+    const former = claim(3, auth, "atlas_session", { kind: "text", value: "atlas bearer token" });
+    const current = claim(4, auth, "atlas_session", { kind: "text", value: "atlas signed cookie" });
+    const conflict = claim(5, auth, "atlas_session", { kind: "text", value: "atlas gateway session" });
+    const stale = claim(6, auth, "atlas_session", { kind: "text", value: "atlas stale observation" }, 1_700_000_000_001);
+    db.supersedeClaim(scope, { priorClaimId: former, replacementClaimId: current });
+    const cite = (id, excerpt, claims) => {
+      const evidence = db.createEvidence(scope, { evidenceId: fixtureId("evd_", id), sourceKind: "file", locator: `fixture-${id}.ts`, excerpt, trustClass: "local_file" });
+      for (const claimId of claims) db.attachEvidence(scope, { claimId, evidenceId: evidence.evidenceId, role: "primary" });
+      return evidence.evidenceId;
+    };
+    const shared = cite(1, "Atlas session decisions and dependencies", [aToB, bToA, former, current]);
+    const opposing = cite(2, "Atlas gateway session conflicts with cookie decision", [conflict]);
+    const retrieval = new KnowledgeGraphRetrieval(fixture.database.open(), db);
+    const searches = await Promise.all(["atlas session", "atlas cookie gateway"].map(async (query) =>
+      boundSearchResponse(retrieval.search(scope, { query, limit: 20 })).value));
+    const matches = new Map(searches.flatMap((response) => response.results).map((result) => [result.id, result]));
+    assert.equal(matches.get(current).citations[0].evidenceId, shared);
+    assert.equal(matches.get(conflict).citations[0].evidenceId, opposing);
+    assert.equal(matches.has(former), false);
+    assert.equal(matches.has(stale), false);
+    const history = boundGetResponse(retrieval.get(scope, { id: current, view: "history" })).value;
+    assert.deepEqual(history.history.map(({ id, status }) => [id, status]), [[former, "superseded"]]);
+    assert.equal(history.history[0].citations[0].evidenceId, shared);
+    const neighbors = boundGetResponse(retrieval.get(scope, { id: api, view: "neighbors" })).value;
+    assert.deepEqual(neighbors.neighbors.map((edge) => [edge.claim.id, edge.direction, edge.neighborEntityId]), [
+      [aToB, "outgoing", auth], [bToA, "incoming", auth],
+    ]);
+    assert.deepEqual(retrieval.get(scope, { id: stale, asOf: new Date(1_700_000_000_000).toISOString() }).target.citations, []);
+
+    const evidence = retrieval.get(scope, { id: shared, view: "evidence" });
+    const bounded = boundGetResponse(evidence, 1_024);
+    assert.equal(bounded.value.target.evidence.evidenceId, shared);
+    assert.ok(bounded.value.target.claims.length < evidence.target.claims.length);
+    assert.equal(bounded.value.truncated, true);
+    assert.deepEqual(bounded.value, JSON.parse(bounded.text));
+
+    for (let index = 0; index < 28; index++) {
+      const large = claim(100 + index, api, `atlas_bulk_${index}`, { kind: "text", value: `bulk atlas ${"🧪".repeat(850)}` });
+      cite(100 + index, `Bulk ${index} ${"🧪".repeat(750)}`, [large]);
+    }
+    const raw = retrieval.search(scope, { query: "bulk", limit: 20 });
+    const capped = boundSearchResponse(raw);
+    assert.equal(raw.truncated, true);
+    assert.ok(capped.value.results.length < raw.results.length);
+    assert.ok(capped.value.results.some((result) => result.citations.length > 0));
+    assert.equal(capped.value.diagnostics.returnedCount, capped.value.results.length);
+    assert.equal(capped.value.truncated, true);
+    assert.ok(Buffer.byteLength(capped.text) <= 12 * 1024);
+    assert.deepEqual(capped.value, JSON.parse(capped.text));
+    fixture.database.checkIntegrity();
+  } finally { cleanupKnowledgeGraphFixture(fixture); }
 });

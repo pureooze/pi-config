@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 const { TaskMemoryStore } = await import("../../packages/delegate/task-memory.ts");
-const { parentTaskId, extractCandidates, workerResources, lookupHadResults, outputBudget, DEFAULT_DELEGATE_MODEL, resolveDelegateModel, selectThinkingLevel, renderResult, finalizeWorkerOutput } = await import("../../packages/delegate/index.ts");
+const { parentTaskId, extractCandidates, workerResources, lookupHadResults, outputBudget, DEFAULT_DELEGATE_MODEL, resolveDelegateModel, selectThinkingLevel, effectiveThinkingLevel, renderCall, renderResult, finalizeWorkerOutput, formatWorkerFailure } = await import("../../packages/delegate/index.ts");
 const delegateModule = await import("../../packages/delegate/index.ts");
 const delegateExtension = delegateModule.default;
 
@@ -40,6 +40,7 @@ test("delegate progress renderer: expanded in-progress view shows task and curre
   const rendered = result.render(120).join("\n");
   assert.ok(rendered.includes("Inspect the data flow"));
   assert.ok(rendered.includes("src/data.ts"));
+  assert.ok(rendered.includes("Thinking level: medium"));
   assert.ok(rendered.includes("Worker tools: 2 (1 errors)"));
   assert.ok(rendered.includes("Current tool: grep"));
 });
@@ -697,18 +698,21 @@ test("outputBudget: per-invocation requested argument overrides env and defaults
   }
 });
 
-test("workerResources: system prompt escalates architecture, product, and visual decisions and does not mention parent transcript injection", () => {
+test("workerResources: system prompt limits UI work to explicit bounded specs and escalates design decisions", () => {
   const resources = workerResources(() => ({ marker: "empty-runtime" }));
   const prompt = resources.getSystemPrompt();
   assert.ok(typeof prompt === "string" && prompt.length > 0, "system prompt must be a non-empty string");
   assert.ok(prompt.length < 1500, "system prompt stays under the documented size cap");
 
-  // Must escalate architecture, product, and visual decisions.
-  assert.match(prompt, /architecture/i, "system prompt must mention architecture decisions");
-  assert.match(prompt, /product/i, "system prompt must mention product decisions");
-  assert.match(prompt, /visual/i, "system prompt must mention visual decisions");
-  // The prompt uses "report ambiguity to the primary agent" as its escalation directive.
-  assert.match(prompt, /report ambiguity to the primary agent/u, "system prompt must direct the worker to escalate ambiguous decisions to the primary agent");
+  // The parent owns UI/visual design and product behavior; the worker cannot invent them.
+  assert.match(prompt, /No UI\/visual design/i);
+  assert.match(prompt, /do not invent layout, styling, hierarchy, or product behavior/i);
+  assert.match(prompt, /parent decides/i);
+  // UI implementation is allowed only for small bounded tasks with explicit specifications.
+  assert.match(prompt, /Implement only small UI pieces/i);
+  assert.match(prompt, /explicit parent design\/interaction specs/i);
+  assert.match(prompt, /Don't guess/i);
+  assert.match(prompt, /report to primary/u, "system prompt must direct the worker to escalate ambiguous specs");
 
   // Must not mention parent transcript injection.
   assert.doesNotMatch(prompt, /parent\s+transcript/u, "system prompt must not reference a parent transcript");
@@ -727,32 +731,34 @@ test("workerResources: system prompt escalates architecture, product, and visual
   assert.deepEqual(resources.getAppendSystemPromptSources(), []);
 });
 
-test("DEFAULT_DELEGATE_MODEL: default worker model is the local Ollama Qwen subagent", () => {
-  assert.equal(DEFAULT_DELEGATE_MODEL, "home-ollama/smtek/Qwen3.8-27B:Q3_K_M", "default must be the Fedora home-ollama Qwen model");
+test("formatWorkerFailure: includes failure stage and safe error details", () => {
+  assert.equal(formatWorkerFailure("worker session creation", new TypeError("session setup failed")),
+    "Worker failed during worker session creation (TypeError): session setup failed");
+  assert.equal(formatWorkerFailure("provider authentication check", new Error("invalid key sk-abcdefgh12345678")),
+    "Worker failed during provider authentication check (Error): invalid key [REDACTED_SECRET]");
 });
 
-test("selectThinkingLevel: returns 'off' for the default Ollama Qwen subagent", () => {
-  // The default worker is home-ollama/smtek/Qwen3.8-27B:Q3_K_M: no adaptive-thinking override, so "off".
-  assert.equal(selectThinkingLevel("home-ollama", "smtek/Qwen3.8-27B:Q3_K_M"), "off", "default Qwen subagent keeps thinking off");
-  // The legacy adaptive-thinking target still classifies as "low" when explicitly selected.
-  assert.equal(selectThinkingLevel("minimax", "MiniMax-M3.1-Flash-Preview"), "low", "M3.1 Flash Preview override keeps adaptive low thinking");
-  // Other provider/model combinations keep the previous behavior.
-  assert.equal(selectThinkingLevel("minimax", "MiniMax-M3"), "off", "legacy M3 keeps thinking off");
-  assert.equal(selectThinkingLevel("openrouter", "minimax/minimax-m3"), "off", "openrouter alias keeps thinking off");
-  assert.equal(selectThinkingLevel("openai", "gpt-5"), "off", "unrelated provider keeps thinking off");
-  assert.equal(selectThinkingLevel("", ""), "off", "empty inputs keep thinking off");
+test("DEFAULT_DELEGATE_MODEL: default worker model is GPT Luna 6", () => {
+  assert.equal(DEFAULT_DELEGATE_MODEL, "openai/gpt-6-luna", "default must be GPT Luna 6");
 });
 
-test("selectThinkingLevel: is exact-match — case and whitespace changes fall back to 'off'", () => {
-  assert.equal(selectThinkingLevel("minimax", "MiniMax-M3.1-FLASH-PREVIEW"), "off", "case must match exactly");
-  assert.equal(selectThinkingLevel("minimax", "MiniMax-M3.1-Flash-Preview "), "off", "trailing whitespace breaks the match");
-  assert.equal(selectThinkingLevel("MiniMax", "MiniMax-M3.1-Flash-Preview"), "off", "provider case must match exactly");
+test("selectThinkingLevel: defaults to medium, accepts invocation override, and preserves adaptive low behavior", () => {
+  assert.equal(selectThinkingLevel("openai", "gpt-6-luna"), "medium");
+  assert.equal(selectThinkingLevel("openai", "gpt-6-luna", "high"), "high");
+  assert.equal(selectThinkingLevel("minimax", "MiniMax-M3.1-Flash-Preview"), "low");
+  assert.equal(selectThinkingLevel("minimax", "MiniMax-M3.1-Flash-Preview", "medium"), "medium");
+  assert.equal(selectThinkingLevel("minimax", "MiniMax-M3"), "medium");
 });
 
-test("selectThinkingLevel: only sends 'low' for that exact provider/model pair, never 'off'", () => {
-  const level = selectThinkingLevel("minimax", "MiniMax-M3.1-Flash-Preview");
-  assert.notEqual(level, "off", "adaptive-thinking target must never receive a disabled-thinking request");
-  assert.equal(level, "low");
+test("renderCall: shows effective thinking level when omitted and overridden", () => {
+  const theme = { fg: (_color, text) => text };
+  const omitted = renderCall({ task: "Inspect" }, theme, { expanded: true }).render(120).join("\\n");
+  assert.match(omitted, /Thinking level: medium/);
+  const override = renderCall({ task: "Inspect", thinkingLevel: "high" }, theme, { expanded: false }).render(120).join("");
+  assert.match(override, /thinking: high/);
+  const adaptive = renderCall({ task: "Inspect", model: "minimax/MiniMax-M3.1-Flash-Preview" }, theme, { expanded: true }).render(120).join("\n");
+  assert.match(adaptive, /Thinking level: low/);
+  assert.equal(effectiveThinkingLevel(undefined, "minimax/MiniMax-M3.1-Flash-Preview"), "low");
 });
 
 function captureModelEnv() {
@@ -776,7 +782,7 @@ test("PI_DELEGATE_MODEL: when unset, the tool's resolved model name equals DEFAU
     delete process.env.PI_DELEGATE_MODEL;
     const resolved = resolveDelegateModel(undefined);
     assert.equal(resolved, DEFAULT_DELEGATE_MODEL, "unresolved default must equal DEFAULT_DELEGATE_MODEL");
-    assert.equal(resolved, "home-ollama/smtek/Qwen3.8-27B:Q3_K_M");
+    assert.equal(resolved, "openai/gpt-6-luna");
   } finally {
     restoreModelEnv(snapshot);
   }
@@ -788,9 +794,9 @@ test("PI_DELEGATE_MODEL: an explicit override is not replaced by the new default
     process.env.PI_DELEGATE_MODEL = "openrouter/minimax/minimax-m3";
     const resolved = resolveDelegateModel(undefined);
     assert.equal(resolved, "openrouter/minimax/minimax-m3", "environment override must take precedence over DEFAULT_DELEGATE_MODEL");
-    // And the helper still classifies the override as 'off' so legacy behavior is preserved.
+    // Model overrides do not alter the new medium thinking default.
     const [provider, ...rest] = resolved.split("/");
-    assert.equal(selectThinkingLevel(provider, rest.join("/")), "off");
+    assert.equal(selectThinkingLevel(provider, rest.join("/")), "medium");
   } finally {
     restoreModelEnv(snapshot);
   }
@@ -817,8 +823,8 @@ test("finalizeWorkerOutput: non-empty text is trimmed and status is preserved", 
   assert.equal(r.status, "completed");
   assert.equal(r.emptyFinalText, false);
 
-  const failed = finalizeWorkerOutput(" done ", "failed", d);
-  assert.equal(failed.output, "done");
+  const failed = finalizeWorkerOutput(" done ", "failed", { ...d, failureStage: "worker execution" });
+  assert.match(failed.output, /^done\n\nDelegate diagnostic: stage=worker execution/u);
   assert.equal(failed.status, "failed");
   assert.equal(failed.emptyFinalText, false);
 
@@ -834,6 +840,7 @@ test("finalizeWorkerOutput: whitespace-only output yields a nonempty useful diag
   assert.ok(r.output.trim().length > 0, "diagnostic must be non-empty");
   assert.equal(r.status, "aborted");
   assert.equal(r.emptyFinalText, true);
+  assert.match(r.output, /stage=worker execution/i, "diagnostic names the failure stage");
   assert.match(r.output, /stop\s*reason/i, "diagnostic mentions stopReason");
   assert.match(r.output, /length_limit/, "diagnostic includes the stopReason value");
   assert.match(r.output, /assistant/i, "diagnostic mentions assistant messages");

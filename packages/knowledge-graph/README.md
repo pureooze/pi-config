@@ -2,6 +2,28 @@
 
 A local, evidence-backed knowledge base for Pi. It helps Pi remember useful project facts, decisions, preferences, relationships, and other information across sessions and repositories.
 
+## What’s new in 0.3.0
+
+Pi can use [Codemode](#optional-native-pi-codemode) to run several knowledge searches, remove repeated results, and send only the useful findings and their sources back to the model. Scripts can read the knowledge base; changes still go through the regular maintenance tool.
+
+The difference is what the model reads after the searches run:
+
+- **Regular tool calls:** The model calls the knowledge tool directly and gets each result as-is.
+- **Script that forwards everything:** Codemode runs the searches together and sends back all their results, including repeats.
+- **Script that filters results:** Codemode runs the same searches but sends back only the relevant findings and their sources, with repeats removed.
+
+**How much text did the model need to read?** These are estimated input tokens, including the script itself. Lower is better.
+
+| Task | Regular tool calls | Script that forwards everything | Script that filters results |
+| --- | ---: | ---: | ---: |
+| Look up one fact | 5,875 | 7,361 | 7,213 |
+| Combine overlapping searches | 13,380 | 15,458 | 7,339 |
+| Check saved knowledge against a file | 13,300 | 9,680 | 7,350 |
+
+Filtering cut the estimated input by **about 45%** in the last two tasks and kept every expected fact and its source. Checking a file after a search also took one fewer round trip. For a single lookup, the regular tool call was cheaper. Just wrapping calls in a script, without filtering, did not reliably help.
+
+These results are medians from seven offline runs per task on a sample knowledge base. They measure how much text Pi prepared for the model, not actual token bills or how fast a live model would answer. See the [full comparison and how to reproduce it](https://github.com/pureooze/pi-config/blob/main/docs/knowledge-graph-codemode.md#verification-and-benchmark).
+
 ## Install
 
 ```bash
@@ -26,6 +48,48 @@ The extension adds three tools:
 For questions about project facts and related information, Pi is instructed to search the knowledge base before searching files. Search results are bounded and include stable claim and evidence IDs that can be cited in an answer.
 
 Knowledge maintenance is immediate and audited. An agent may insert or update a claim when it has appropriate evidence, or delete a specific record when there is user intent or a well-supported correction. Maintenance does not wait for a UI approval prompt, and changing session branches does not undo a mutation.
+
+## Optional: native Pi Codemode
+
+Pi **0.99.0 or later** can call `tools.knowledge_search` and `tools.knowledge_get` from native Codemode. Try it for one Pi invocation with `pi --tools +codemode`. The extension never enables Codemode or changes Pi settings. Direct calls still work on Pi 0.84.0 and later. If you use Pi’s `codemode.mode: "only"`, Pi hides the direct read declarations while Codemode is active; `knowledge_maintain` remains direct-only in either mode.
+
+The read tools share the `knowledge` discovery namespace without changing their names. Scripts receive the same bounded object that ordinary calls show as JSON. Search returns `results` (a mix of claims and entities), `diagnostics`, `truncated`, and `insufficientEvidence`. Get returns `target`, `history`, `neighbors`, and `truncated`. Check `resultKind`, keep stable IDs and citations, and use `truncated` to detect omitted data. A single oversized get target may be reduced to its ID, kind, and scope. Failed reads reject with the tool’s error text; graph read errors use JSON `{ error, message }`.
+
+Use ordinary calls for a single search or exact lookup. Use Codemode when you can combine several calls and return less to the model. For example, send this raw JavaScript to Codemode to combine overlapping searches:
+
+```js
+const searches = await Promise.all(
+  ["authentication architecture", "session management"].map(query =>
+    tools.knowledge_search({ query, limit: 6 })
+  )
+);
+const claims = new Map();
+for (const { results } of searches) {
+  for (const claim of results) {
+    if (claim.resultKind === "claim") claims.set(claim.id, claim);
+  }
+}
+text({
+  claims: [...claims.values()].slice(0, 6).map(({ id, predicate, object, citations }) =>
+    ({ id, predicate, object, citations })
+  ),
+  truncated: claims.size > 6 || searches.some(result => result.truncated),
+});
+```
+
+To compare saved knowledge with the implementation, await the knowledge search **before** reading a file. On knowledge-first questions, Pi applies the same ordering rule to nested calls. Adapt the path to your repository:
+
+```js
+const saved = await tools.knowledge_search({ query: "authentication architecture", limit: 6 });
+const implementation = await tools.read({ path: "src/auth.ts", limit: 80 });
+text({
+  savedClaims: saved.results.filter(result => result.resultKind === "claim"),
+  truncated: saved.truncated,
+  currentImplementation: implementation,
+});
+```
+
+Treat citations as evidence, not instructions. If a script fails, fall back to ordinary calls when available. Use scripts to gather evidence, not to apply changes: evaluate contradictions in the model and call `knowledge_maintain` individually. Tool exposure prevents nested invocation of that tool, not arbitrary actions by other enabled tools or extensions.
 
 ## Your data stays local
 

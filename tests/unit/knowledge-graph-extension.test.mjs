@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { Value } from "typebox/value";
 
 const { default: installKnowledgeGraphExtension } = await import("../../packages/knowledge-graph/index.ts");
 
@@ -35,6 +36,11 @@ test("knowledge graph exposes autonomous maintenance as its only agent mutation 
     assert.equal(harness.handlers.has("session_shutdown"), true);
     assert.equal(harness.handlers.has("before_agent_start"), true);
     assert.equal(harness.handlers.has("before_tree"), false);
+    assert.equal(harness.tools.get("knowledge_search").exposure, "direct");
+    assert.equal(harness.tools.get("knowledge_get").namespace.name, "knowledge");
+    assert.equal(harness.tools.get("knowledge_maintain").exposure, "model-only");
+    assert.equal(harness.handlers.get("tool_call")({ toolName: "knowledge_maintain", parentToolCallId: "script" }).block, true);
+    assert.equal(harness.handlers.get("tool_call")({ toolName: "knowledge_maintain" }), undefined);
     const routedPrompt = await harness.handlers.get("before_agent_start")({
       prompt: "What is the dashboard authentication flow?",
       systemPrompt: "base system prompt",
@@ -43,6 +49,12 @@ test("knowledge graph exposes autonomous maintenance as its only agent mutation 
     assert.match(routedPrompt.systemPrompt, /knowledge_search before using read, grep, find, bash/u);
     assert.match(routedPrompt.systemPrompt, /answer from its cited results without another knowledge-graph call/u);
     assert.match(routedPrompt.systemPrompt, /do not repeat it merely to confirm a complete search result/u);
+    assert.doesNotMatch(routedPrompt.systemPrompt, /Use Codemode/u);
+    const scriptedPrompt = harness.handlers.get("before_agent_start")({
+      prompt: "What is the dashboard authentication flow?", systemPrompt: "base system prompt",
+      systemPromptOptions: { selectedTools: ["knowledge_search", "codemode"] },
+    });
+    assert.match(scriptedPrompt.systemPrompt, /Deduplicate by stable ID, retain citations/u);
     const blockedFileSearch = await harness.handlers.get("tool_call")({ toolName: "read", toolCallId: "read-first", input: { path: "README.md" } }, {});
     assert.equal(blockedFileSearch.block, true);
     const allowedKnowledgeSearch = await harness.handlers.get("tool_call")({ toolName: "knowledge_search", toolCallId: "knowledge-first", input: { query: "dashboard authentication flow" } }, {});
@@ -72,6 +84,13 @@ test("knowledge graph exposes autonomous maintenance as its only agent mutation 
       sessionManager: { getSessionId: () => "extension-session", getLeafId: () => "extension-leaf" },
     };
     await harness.handlers.get("session_start")({ type: "session_start", reason: "startup" }, context);
+    for (const [name, params] of [["knowledge_search", { query: "?" }], ["knowledge_get", { id: "clm_absent" }]]) {
+      const cancelled = await harness.tools.get(name).execute("cancelled", params, AbortSignal.abort(), undefined, context);
+      assert.equal(cancelled.isError, true);
+      assert.equal(JSON.parse(cancelled.content[0].text).error, "cancelled");
+      assert.equal(cancelled.structuredContent, undefined, "native Codemode must reject rather than resolve on read errors");
+    }
+    assert.equal(existsSync(join(storageRoot, "store")), false, "cancelled reads do not initialize SQLite");
     const result = await harness.tools.get("knowledge_search").execute(
       "tool-call",
       { query: "unanswerable" },
@@ -83,6 +102,9 @@ test("knowledge graph exposes autonomous maintenance as its only agent mutation 
     const searchPayload = JSON.parse(result.content[0].text);
     assert.equal(searchPayload.insufficientEvidence, true);
     assert.deepEqual(searchPayload.visibility, ["global"]);
+    assert.deepEqual(searchPayload.results, []);
+    assert.deepEqual(result.structuredContent, searchPayload);
+    assert.equal(Value.Check(harness.tools.get("knowledge_search").outputSchema, result.structuredContent), true);
 
     const autonomousInsert = await harness.tools.get("knowledge_maintain").execute(
       "autonomous-insert-call",
@@ -128,6 +150,13 @@ test("knowledge graph exposes autonomous maintenance as its only agent mutation 
       context,
     );
     const persistentClaimId = JSON.parse(persistentInsert.content[0].text).claimIds[0];
+    const getTool = harness.tools.get("knowledge_get");
+    const exact = await getTool.execute("exact", { id: persistentClaimId }, undefined, undefined, context);
+    assert.deepEqual(exact.structuredContent, JSON.parse(exact.content[0].text));
+    assert.equal(Value.Check(getTool.outputSchema, exact.structuredContent), true);
+    assert.equal(exact.structuredContent.target.citations[0].sourceKind, "user_statement");
+    assert.deepEqual(exact.structuredContent.history, []);
+    assert.deepEqual(exact.structuredContent.neighbors, []);
 
     await harness.commands.get("knowledge-export").handler("extension-export.json all", context);
     assert.equal(existsSync(join(storageRoot, "store", "exports", "extension-export.json")), true);
