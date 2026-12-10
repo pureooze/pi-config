@@ -39,11 +39,12 @@ Requirements:
 
 ## How it works
 
-The extension adds three tools:
+The extension adds four tools:
 
 - **`knowledge_search`** searches accepted knowledge and returns compact evidence citations.
 - **`knowledge_get`** expands a cited record when you need its history, evidence, or relationships.
 - **`knowledge_maintain`** inserts, updates, or deletes one evidence-backed record.
+- **`knowledge_subgraph`** creates or selects a named graph in an unpinned session.
 
 For questions about project facts and related information, Pi is instructed to search the knowledge base before searching files. Search results are bounded and include stable claim and evidence IDs that can be cited in an answer.
 
@@ -51,9 +52,9 @@ Knowledge maintenance is immediate and audited. An agent may insert or update a 
 
 ## Optional: native Pi Codemode
 
-Pi **0.99.0 or later** can call `tools.knowledge_search` and `tools.knowledge_get` from native Codemode. Try it for one Pi invocation with `pi --tools +codemode`. The extension never enables Codemode or changes Pi settings. Direct calls still work on Pi 0.84.0 and later. If you use Pi’s `codemode.mode: "only"`, Pi hides the direct read declarations while Codemode is active; `knowledge_maintain` remains direct-only in either mode.
+Pi **0.99.0 or later** can call `tools.knowledge_search` and `tools.knowledge_get` from native Codemode. Try it for one Pi invocation with `pi --tools +codemode`. The extension never enables Codemode or changes Pi settings. Direct calls still work on Pi 0.84.0 and later. If you use Pi’s `codemode.mode: "only"`, Pi hides the direct read declarations while Codemode is active; `knowledge_maintain` and `knowledge_subgraph` remain direct-only in either mode.
 
-The read tools share the `knowledge` discovery namespace without changing their names. Scripts receive the same bounded object that ordinary calls show as JSON. Search returns `results` (a mix of claims and entities), `diagnostics`, `truncated`, and `insufficientEvidence`. Get returns `target`, `history`, `neighbors`, and `truncated`. Check `resultKind`, keep stable IDs and citations, and use `truncated` to detect omitted data. A single oversized get target may be reduced to its ID, kind, and scope. Failed reads reject with the tool’s error text; graph read errors use JSON `{ error, message }`.
+The read tools share the `knowledge` discovery namespace without changing their names. Scripts receive the same bounded object that ordinary calls show as JSON. Search returns `results` (a mix of claims and entities), `diagnostics`, `truncated`, and `insufficientEvidence`. Get returns `target`, `history`, `neighbors`, and `truncated`. Both return `graph`, the name of the database read. Check `resultKind`, keep stable IDs and citations, and use `truncated` to detect omitted data. A single oversized get target may be reduced to its ID, kind, and scope. Failed reads reject with the tool’s error text; graph read errors use JSON `{ error, message }`.
 
 Use ordinary calls for a single search or exact lookup. Use Codemode when you can combine several calls and return less to the model. For example, send this raw JavaScript to Codemode to combine overlapping searches:
 
@@ -103,7 +104,7 @@ The extension does not provide cloud sync or network ingestion. By default it st
 └── config.json
 ```
 
-The database is created when the extension first needs storage. All accepted records use one shared knowledge scope for the Pi installation, so knowledge saved while working in one repository can be retrieved from another repository on the same machine.
+The database is created when the extension first needs storage. By default, knowledge is shared across repositories on the same machine. Named subgraphs opt out of that shared store without changing or moving any existing records.
 
 The package does not include or access any existing graph when you install it. Your graph is created and maintained locally at runtime.
 
@@ -149,7 +150,53 @@ You can also put these preferences in `~/.pi/agent/knowledge-graph/config.json`:
 }
 ```
 
-A trusted project may use `.pi/knowledge-graph.json` for the same two preferences. Project configuration cannot change the storage location or knowledge visibility. Environment variables take precedence over file-based preferences.
+A trusted project may use `.pi/knowledge-graph.json` at the repository root (or working directory outside Git) for the same preferences. Environment variables take precedence over file-based preferences.
+
+### Isolate knowledge in a named subgraph
+
+In an unpinned session, ask Pi to **“Create a knowledge subgraph named atlas.”** The agent calls `knowledge_subgraph` with `{"operation":"create","name":"atlas"}`. This creates an empty subgraph and makes it active without moving any records. If the name already exists, creation fails without switching. To switch explicitly, ask Pi to use an existing graph: `{"operation":"use","name":"atlas"}`. Use `global` to return to shared knowledge. The data persists, but the selection resets to the configured default when you start or reload a session.
+
+A project or host pin disables both operations, including when explicitly pinned to `global`. The agent cannot override the pin through the extension.
+
+To keep a project's knowledge separate from the shared graph, put this in its trusted `.pi/knowledge-graph.json`:
+
+```json
+{
+  "subgraph": "atlas"
+}
+```
+
+For a CLI or RPC app, set `PI_KNOWLEDGE_GRAPH_SUBGRAPH` in the Pi subprocess environment. This overrides the project selection, even in an untrusted project:
+
+```bash
+PI_KNOWLEDGE_GRAPH_SUBGRAPH=atlas pi --mode rpc
+```
+
+For an in-process Pi SDK app, pass a pinned factory in `DefaultResourceLoader`'s `extensionFactories` instead of loading the default extension alongside it:
+
+```ts
+import { createKnowledgeGraphExtension } from "@pureooze/pi-knowledge-graph/index.ts";
+
+const extensionFactories = [createKnowledgeGraphExtension({ subgraph: "atlas" })];
+```
+
+Precedence is **SDK factory → environment → trusted project → shared `global` graph**. Use `global` to explicitly select the original shared database. Names must be 1–64 lowercase ASCII letters, digits, or hyphens, starting with a letter or digit. An invalid selected name disables graph access for that session rather than falling back to `global`. Restart or reload after changing project configuration; restart the process to apply a new environment setting.
+
+A named graph is created on first use under `<storage root>/subgraphs/<name>/`, with its own SQLite database, backups, and exports. Use the same name in multiple trusted projects to share that subgraph. Import, export, and purge apply only to the active graph. Reads and agent maintenance default to the active graph, but unpinned agents can target other graphs explicitly. `/knowledge-status` shows the active name. The `global` scope ID in tool responses and snapshots is internal to each database; it does not mean that results were read from the shared graph.
+
+#### Compare graphs without switching
+
+In an unpinned session, pass `graph` to each `knowledge_search` or `knowledge_get` call. For example, send `{"graph":"atlas","query":"session management"}` and `{"graph":"global","query":"session management"}` as parallel calls, or use `Promise.all` in Codemode. If you need to tolerate a missing graph, use `Promise.allSettled` instead. Wait for graph creation to succeed before querying a new graph.
+
+Each result names its source in `graph`. Keep that value with each ID: pass it to `knowledge_get`, and deduplicate on `(graph, id)` rather than on ID alone. Targeted reads never change the active graph or the destination of a later write. They do not fall back if the named graph is unavailable. Pinned sessions reject any target other than the pinned graph. Standalone MCP remains read-only and bound to its configured graph.
+
+#### Write to multiple graphs without switching
+
+Pass `graph` to each `knowledge_maintain` call when inserting, updating, or deleting across graphs. Use the source graph of the target ID for updates and deletes. The result includes the graph that was written. Other graphs must already exist, and pinned sessions cannot write outside their pin. Calls without `graph` still write to the active graph.
+
+Independent writes to different graphs can be issued as separate direct tool calls in the same turn. Each write is audited and commits independently; one can succeed even if another fails. Writes remain direct-only, not available inside Codemode.
+
+This is **organizational isolation**, not an access-control or process sandbox. Apps should not expose other graph tool providers, unrestricted shell/file access, or unpinned worker sessions if those would allow access to other local graphs. A factory pin applies only to that extension instance; a subprocess such as the MCP server needs its own environment setting.
 
 ## Commands
 
@@ -161,7 +208,7 @@ Run these commands in Pi:
 /knowledge-status
 ```
 
-Shows the shared scope, database path, schema version, record counts, and configuration warnings without printing knowledge content.
+Shows the active graph, database path, schema version, record counts, and configuration warnings without printing knowledge content.
 
 ### Export the knowledge base
 
@@ -170,7 +217,7 @@ Shows the shared scope, database path, schema version, record counts, and config
 /knowledge-export my-backup.json
 ```
 
-Writes a private canonical JSON export to the local `exports/` directory. Backups and exports contain your graph data; protect or delete them like the database itself.
+Writes a private canonical JSON export to the active graph's `exports/` directory. Backups and exports contain your graph data; protect or delete them like the database itself.
 
 ### OKF import and export
 
@@ -186,7 +233,7 @@ Writes a private canonical JSON export to the local `exports/` directory. Backup
 - **Import:** reads a local bundle, validates it, shows counts, warnings and a truncated sample, then requires interactive confirmation. No UI, cancellation, validation failure, or changes during confirmation mean no imported records. Applying the batch is atomic and uses the existing secret scanning, evidence validation, deduplication and audited maintenance path. Reimporting the same bundle does not duplicate claims; imports do not update, supersede or delete existing claims.
 - **Our exports:** the structured `x-pi-knowledge` claims are authoritative. Editing just the rendered Markdown body does not edit those claims. Unsupported extension versions fail validation. Imported evidence is attributed to the local bundle file; asserted original source kinds/locators are not promoted to trusted local evidence.
 - **External bundles:** unknown concept types are accepted as generic concepts. The entire document, including unknown metadata, is preserved in `okf_content` text chunks rather than interpreted as typed graph relationships. Draft, deprecated, and stale concepts are skipped with warnings. `index.md` and `log.md` are navigation/history, not concepts. Non-Markdown assets are skipped.
-- **Safety:** imported verification is untrusted; links and sources are never fetched, and executors/attesters are never run. Bundle/entry symlinks and special files are rejected. YAML aliases and custom tags are unsupported. Limits: 256 KiB per Markdown file, 16 MiB total Markdown, 1,000 concepts, 4,000 filesystem entries, 16 directory levels, and 10,000 candidate claims. Oversized exports fail rather than silently truncate. Import is user-command-only; `knowledge_maintain` remains the sole agent-facing mutation tool.
+- **Safety:** imported verification is untrusted; links and sources are never fetched, and executors/attesters are never run. Bundle/entry symlinks and special files are rejected. YAML aliases and custom tags are unsupported. Limits: 256 KiB per Markdown file, 16 MiB total Markdown, 1,000 concepts, 4,000 filesystem entries, 16 directory levels, and 10,000 candidate claims. Oversized exports fail rather than silently truncate. Import is user-command-only; `knowledge_maintain` remains the sole agent-facing tool for changing records.
 
 Exports contain private knowledge and local source paths. Inspect and redact bundles before sharing; exporting never uploads or commits them.
 
@@ -198,7 +245,7 @@ Exports contain private knowledge and local source paths. Inspect and redact bun
 
 Previews the records affected by deleting one entity, claim, evidence record, or related item, then asks for confirmation.
 
-To clear the shared knowledge records:
+To clear all knowledge records in the active graph:
 
 ```text
 /knowledge-forget purge
@@ -212,7 +259,7 @@ Uninstalling or disabling the extension does not delete its database, backups, e
 
 ## OpenCode integration
 
-This package also includes a read-only MCP server for OpenCode. The server exposes `knowledge_search` and `knowledge_get` against the same shared SQLite store used by Pi.
+This package also includes a read-only MCP server for OpenCode. The server exposes `knowledge_search` and `knowledge_get` against the same local stores used by Pi. It defaults to the shared graph and honors `PI_KNOWLEDGE_GRAPH_SUBGRAPH` in the server process environment. It does not read project preferences because standalone MCP has no Pi project-trust context.
 
 From this repository, register it globally with:
 
@@ -227,6 +274,6 @@ The server intentionally does not expose knowledge maintenance yet. Add writes o
 - Retrieval uses lexical full-text search and bounded relationship expansion; it does not use embeddings.
 - There is no cloud sync, automatic session mining, multi-user ACL, or code call-graph indexing.
 - Secret detection is best-effort, not a guarantee.
-- Autonomous maintenance can change the shared graph without a separate UI approval step; review the evidence and use deletion commands when records need correction.
+- Autonomous maintenance can change the active or explicitly targeted graph without a separate UI approval step; review the evidence and use deletion commands when records need correction.
 
 For implementation details, see the [operations guide](https://github.com/pureooze/pi-config/blob/main/docs/knowledge-graph-mvp-operations.md), [threat model](https://github.com/pureooze/pi-config/blob/main/docs/knowledge-graph-mvp-adr-006-threat-model-data-flow.md), and [autonomous maintenance policy](https://github.com/pureooze/pi-config/blob/main/docs/knowledge-graph-adr-008-autonomous-agent-maintenance.md).

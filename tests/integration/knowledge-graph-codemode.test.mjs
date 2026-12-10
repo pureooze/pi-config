@@ -6,6 +6,7 @@ import test from "node:test";
 import { Type } from "typebox";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { createKnowledgeGraphExtension } from "../../packages/knowledge-graph/index.ts";
 import {
   pi, createKnowledgeSession, disposeKnowledgeSession, done, runOffline, scriptJSON, textOf, toolCall, withKnowledgeStore,
 } from "../helpers/knowledge-graph-codemode.mjs";
@@ -55,6 +56,92 @@ test("direct calls with Codemode disabled and read-only OpenCode stdio MCP see t
       const exact = await client.callTool({ name: "knowledge_get", arguments: { id: inserted.claimIds[0] } });
       assert.deepEqual(JSON.parse(textOf(exact)), get);
     } finally { await client.close(); }
+  } finally { await disposeKnowledgeSession(session); }
+}));
+
+test("an SDK pin and an MCP subprocess can use the same isolated subgraph", { timeout: 15_000 }, async () => withRoot(async (root) => {
+  const shared = await createKnowledgeSession(root, { graph: createKnowledgeGraphExtension({ subgraph: "global" }) });
+  let sharedId;
+  try { sharedId = (await seed(shared)).claimIds[0]; }
+  finally { await disposeKnowledgeSession(shared); }
+
+  const atlas = await createKnowledgeSession(root, { graph: createKnowledgeGraphExtension({ subgraph: "atlas" }) });
+  let atlasId;
+  try {
+    atlasId = (await seed(atlas)).claimIds[0];
+    const { results } = await runOffline(atlas, "Find the fixture.", (index) => index ? done : [
+      toolCall("knowledge_search", { query: "authentication" }), toolCall("knowledge_get", { id: sharedId }),
+    ]);
+    assert.deepEqual(JSON.parse(textOf(results.at(-2))).results.filter(({ resultKind }) => resultKind === "claim").map(({ id }) => id), [atlasId]);
+    assert.equal(results.at(-1).isError, true);
+  } finally { await disposeKnowledgeSession(atlas); }
+
+  const client = new Client({ name: "knowledge-mcp-subgraph-fixture", version: "1.0.0" });
+  try {
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [new URL("../../packages/knowledge-graph/mcp-server.ts", import.meta.url).pathname],
+      cwd: root,
+      env: { PI_KNOWLEDGE_GRAPH_DIR: process.env.PI_KNOWLEDGE_GRAPH_DIR, PI_KNOWLEDGE_GRAPH_SUBGRAPH: "atlas" },
+      stderr: "pipe",
+    }));
+    const search = await client.callTool({ name: "knowledge_search", arguments: { query: "authentication" } });
+    assert.notEqual(search.isError, true);
+    assert.deepEqual(JSON.parse(textOf(search)).results.filter(({ resultKind }) => resultKind === "claim").map(({ id }) => id), [atlasId]);
+    const other = await client.callTool({ name: "knowledge_get", arguments: { id: sharedId } });
+    assert.equal(other.isError, true);
+  } finally { await client.close(); }
+}));
+
+test("the agent can create and select a subgraph using the Pi tool interface", async () => withRoot(async (root) => {
+  const session = await createKnowledgeSession(root, { extraTools: ["knowledge_subgraph"] });
+  try {
+    const shared = await seed(session);
+    const { results } = await runOffline(session, "Create the lab subgraph and search it for the fixture.", (index) => {
+      if (index === 0) return [toolCall("knowledge_subgraph", { operation: "create", name: "lab" })];
+      if (index === 1) return [toolCall("knowledge_get", { id: shared.claimIds[0] })];
+      return done;
+    });
+    assert.equal(results.at(-2).isError, false, textOf(results.at(-2)));
+    assert.deepEqual(JSON.parse(textOf(results.at(-2))), { activeGraph: "lab", created: true });
+    assert.equal(results.at(-1).isError, true);
+    const writes = await runOffline(session, "Record one fixture in each graph.", (index) => index ? done : [
+      toolCall("knowledge_maintain", { ...insert, graph: "global", predicate: "has_global_note" }, "write-global"),
+      toolCall("knowledge_maintain", { ...insert, graph: "lab", predicate: "has_lab_note" }, "write-lab"),
+    ]);
+    const byGraph = new Map(writes.results.slice(-2).map((result) => {
+      assert.equal(result.isError, false, textOf(result));
+      const payload = JSON.parse(textOf(result));
+      return [payload.graph, payload.claimIds[0]];
+    }));
+    assert.equal(byGraph.size, 2);
+    const reads = await runOffline(session, "Check the two fixtures.", (index) => index ? done : [
+      toolCall("knowledge_get", { graph: "global", id: byGraph.get("global") }, "read-global"),
+      toolCall("knowledge_get", { id: byGraph.get("lab") }, "read-active"),
+    ]);
+    const output = reads.results.slice(-2).map((result) => JSON.parse(textOf(result)));
+    assert.deepEqual(output.map(({ graph, target }) => [graph, target.predicate]), [
+      ["global", "has_global_note"], ["lab", "has_lab_note"],
+    ]);
+  } finally { await disposeKnowledgeSession(session); }
+}));
+
+test("native Codemode can read two graphs in parallel without switching", native, async () => withRoot(async (root) => {
+  const atlas = await createKnowledgeSession(root, { graph: createKnowledgeGraphExtension({ subgraph: "atlas" }) });
+  let atlasId;
+  try { atlasId = (await seed(atlas)).claimIds[0]; }
+  finally { await disposeKnowledgeSession(atlas); }
+
+  const session = await createKnowledgeSession(root, { mode: "only" });
+  try {
+    const sharedId = (await seed(session)).claimIds[0];
+    const code = `
+const searches = await Promise.all(["global", "atlas"].map(graph => tools.knowledge_search({ graph, query: "authentication" })));
+const exact = await Promise.all(searches.map(({ graph, results }) => tools.knowledge_get({ graph, id: results.find(r => r.resultKind === "claim").id })));
+text({ graphs: exact.map(({ graph, target }) => ({ graph, id: target.id })), defaultGraph: (await tools.knowledge_search({ query: "authentication" })).graph });`;
+    const { results } = await runOffline(session, "Compare the shared and Atlas authentication knowledge.", (index) => index ? done : [toolCall("codemode", { code })]);
+    assert.deepEqual(scriptJSON(results.at(-1)), {
+      graphs: [{ graph: "global", id: sharedId }, { graph: "atlas", id: atlasId }], defaultGraph: "global",
+    });
   } finally { await disposeKnowledgeSession(session); }
 }));
 

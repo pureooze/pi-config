@@ -23,14 +23,14 @@ function extensionHarness() {
   };
 }
 
-test("knowledge graph exposes autonomous maintenance as its only agent mutation path", async () => {
+test("knowledge graph exposes autonomous maintenance as its only agent record mutation path", async () => {
   const storageRoot = mkdtempSync(join(tmpdir(), "pi-knowledge-graph-extension-test-"));
   const previousStorageRoot = process.env.PI_KNOWLEDGE_GRAPH_DIR;
   process.env.PI_KNOWLEDGE_GRAPH_DIR = join(storageRoot, "store");
   try {
     const harness = extensionHarness();
     installKnowledgeGraphExtension(harness.api);
-    assert.deepEqual([...harness.tools.keys()].sort(), ["knowledge_get", "knowledge_maintain", "knowledge_search"]);
+    assert.deepEqual([...harness.tools.keys()].sort(), ["knowledge_get", "knowledge_maintain", "knowledge_search", "knowledge_subgraph"]);
     assert.deepEqual([...harness.commands.keys()].sort(), ["knowledge-export", "knowledge-forget", "knowledge-import", "knowledge-status"]);
     assert.equal(harness.handlers.has("session_start"), true);
     assert.equal(harness.handlers.has("session_shutdown"), true);
@@ -39,6 +39,8 @@ test("knowledge graph exposes autonomous maintenance as its only agent mutation 
     assert.equal(harness.tools.get("knowledge_search").exposure, "direct");
     assert.equal(harness.tools.get("knowledge_get").namespace.name, "knowledge");
     assert.equal(harness.tools.get("knowledge_maintain").exposure, "model-only");
+    assert.equal(harness.tools.get("knowledge_subgraph").exposure, "model-only");
+    assert.equal(harness.handlers.get("tool_call")({ toolName: "knowledge_subgraph", parentToolCallId: "script" }).block, true);
     assert.equal(harness.handlers.get("tool_call")({ toolName: "knowledge_maintain", parentToolCallId: "script" }).block, true);
     assert.equal(harness.handlers.get("tool_call")({ toolName: "knowledge_maintain" }), undefined);
     const routedPrompt = await harness.handlers.get("before_agent_start")({

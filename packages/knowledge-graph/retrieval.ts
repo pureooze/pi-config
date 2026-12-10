@@ -86,6 +86,7 @@ export type SearchDiagnostics = {
 
 export type SearchResponse = {
   readonly schemaVersion: 1;
+  readonly graph?: string;
   readonly visibility: readonly string[];
   readonly results: readonly SearchResult[];
   readonly truncated: boolean;
@@ -137,6 +138,7 @@ export type EvidenceGetResult = {
 
 export type GetResponse = {
   readonly schemaVersion: 1;
+  readonly graph?: string;
   readonly visibility: readonly string[];
   readonly target: EntitySearchResult | ClaimSearchResult | EvidenceGetResult;
   readonly history: readonly ClaimSearchResult[];

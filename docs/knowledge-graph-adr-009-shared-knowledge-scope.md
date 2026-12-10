@@ -6,6 +6,8 @@
 
 **Supersedes:** ADR-003 for knowledge visibility
 
+**Subgraph follow-up:** Shared access remains the default. An explicit [named subgraph](../packages/knowledge-graph/README.md#isolate-knowledge-in-a-named-subgraph) selects a separate SQLite store with its own internal `global` scope. The migration and decision below still apply within each store; named graphs do not reinstate automatic path-based scoping.
+
 ## Decision
 
 The canonical knowledge graph uses one shared `global` scope. Accepted knowledge is available from every Pi session and working directory. The current directory may still be used to locate trusted project configuration and to display context, but it is never used as a knowledge identity, storage partition, or retrieval filter.

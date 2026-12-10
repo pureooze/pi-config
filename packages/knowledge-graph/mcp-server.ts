@@ -9,14 +9,11 @@ import {
   serializeGetResponse,
   serializeSearchResponse,
 } from "./retrieval.ts";
-import { resolveKnowledgeScope } from "./scope.ts";
 
-const cwd = process.env.PWD || process.cwd();
-const project = resolveKnowledgeScope(cwd);
+// Standalone MCP has no Pi project-trust context; only its launcher can pin it.
 const config = resolveKnowledgeGraphConfig({
-  cwd,
-  projectRoot: project.projectRoot,
-  projectTrusted: true,
+  cwd: process.cwd(),
+  projectTrusted: false,
 });
 const database = new KnowledgeGraphDatabase({ paths: config });
 const connection = database.open();
@@ -42,7 +39,7 @@ const registerTool = (server as any).tool.bind(server) as (
 
 registerTool(
   "knowledge_search",
-  "Search the shared Pi knowledge graph for evidence-backed project facts, decisions, preferences, and relationships. Search before inspecting files when the question concerns existing project knowledge.",
+  "Search the configured Pi knowledge graph for evidence-backed project facts, decisions, preferences, and relationships. Search before inspecting files when the question concerns existing project knowledge.",
   {
     query: z.string().min(1).max(512),
     limit: z.number().int().min(1).max(20).optional(),
@@ -57,7 +54,7 @@ registerTool(
         includeHistory,
         asOf,
       });
-      return result(serializeSearchResponse(response));
+      return result(serializeSearchResponse({ ...response, graph: config.subgraph }));
     } catch (error) {
       return {
         ...result(error instanceof Error ? error.message : "Knowledge search failed."),
@@ -86,7 +83,7 @@ registerTool(
         direction,
         asOf,
       });
-      return result(serializeGetResponse(response));
+      return result(serializeGetResponse({ ...response, graph: config.subgraph }));
     } catch (error) {
       return {
         ...result(error instanceof Error ? error.message : "Knowledge lookup failed."),

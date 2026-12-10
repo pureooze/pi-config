@@ -12,6 +12,8 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 const DEFAULT_SEARCH_LIMIT = 8;
 const MAX_SEARCH_LIMIT = 20;
 const DATA_DIRECTORY_ENV = "PI_KNOWLEDGE_GRAPH_DIR";
+const SUBGRAPH_ENV = "PI_KNOWLEDGE_GRAPH_SUBGRAPH";
+const SUBGRAPHS_DIRECTORY = "subgraphs";
 const SEARCH_LIMIT_ENV = "PI_KNOWLEDGE_GRAPH_DEFAULT_SEARCH_LIMIT";
 const SHOW_LOCATORS_ENV = "PI_KNOWLEDGE_GRAPH_SHOW_SOURCE_LOCATORS";
 const GLOBAL_CONFIG_FILENAME = "config.json";
@@ -27,12 +29,15 @@ type ConfigSource = "global" | "project";
 interface SafePreferences {
   defaultSearchLimit?: number;
   showSourceLocators?: boolean;
+  subgraph?: unknown;
 }
 
 export interface ConfigResolutionOptions {
   cwd: string;
   projectRoot?: string;
   projectTrusted: boolean;
+  /** Host pin; takes precedence over environment and trusted project config. */
+  subgraph?: string;
   env?: NodeJS.ProcessEnv;
   homeDirectory?: string;
 }
@@ -43,9 +48,12 @@ export interface StoragePaths {
   readonly backupDirectory: string;
   readonly exportDirectory: string;
   readonly globalConfigPath: string;
+  readonly subgraphBaseDirectory?: string;
 }
 
 export interface KnowledgeGraphConfig extends StoragePaths {
+  readonly subgraph: string;
+  readonly subgraphPinned: boolean;
   readonly projectConfigPath: string | undefined;
   readonly defaultSearchLimit: number;
   readonly showSourceLocators: boolean;
@@ -73,11 +81,12 @@ export class StoragePathError extends Error {
 }
 
 export class KnowledgeGraphConfigError extends Error {
-  readonly code = "invalid_storage_root" as const;
+  readonly code: "invalid_storage_root" | "invalid_subgraph";
 
-  constructor(message: string) {
+  constructor(message: string, code: KnowledgeGraphConfigError["code"] = "invalid_storage_root") {
     super(message);
     this.name = "KnowledgeGraphConfigError";
+    this.code = code;
   }
 }
 
@@ -183,6 +192,10 @@ export function ensurePrivateFile(filePath: string): void {
 }
 
 export function prepareStoragePaths(paths: StoragePaths): void {
+  if (paths.subgraphBaseDirectory !== undefined) {
+    ensurePrivateDirectory(paths.subgraphBaseDirectory);
+    ensurePrivateDirectory(join(paths.subgraphBaseDirectory, SUBGRAPHS_DIRECTORY));
+  }
   ensurePrivateDirectory(paths.rootDirectory);
   ensurePrivateDirectory(paths.backupDirectory);
   ensurePrivateDirectory(paths.exportDirectory);
@@ -197,13 +210,17 @@ export function resolveKnowledgeGraphConfig(options: ConfigResolutionOptions): K
     throw new KnowledgeGraphConfigError(`${DATA_DIRECTORY_ENV} must be an absolute path no longer than ${MAX_PATH_LENGTH} characters.`);
   }
 
-  const storagePaths = makeStoragePaths(configuredRoot || join(homeDirectory, ".pi", "agent", "knowledge-graph"));
+  const basePaths = makeStoragePaths(configuredRoot || join(homeDirectory, ".pi", "agent", "knowledge-graph"));
   const warnings: string[] = [];
-  const globalPreferences = readPreferences(storagePaths.globalConfigPath, "global", true, warnings);
+  const globalPreferences = readPreferences(basePaths.globalConfigPath, "global", true, warnings);
   const projectConfigPath = resolve(options.projectRoot ?? options.cwd, ...PROJECT_CONFIG_RELATIVE_PATH);
   const projectPreferences = options.projectTrusted
     ? readPreferences(projectConfigPath, "project", false, warnings)
     : {};
+  const selected = options.subgraph !== undefined
+    ? options.subgraph
+    : environment[SUBGRAPH_ENV] ?? projectPreferences.subgraph;
+  const subgraph = validateSubgraph(selected === undefined ? "global" : selected);
 
   let defaultSearchLimit = globalPreferences.defaultSearchLimit ?? DEFAULT_SEARCH_LIMIT;
   let showSourceLocators = globalPreferences.showSourceLocators ?? false;
@@ -221,12 +238,64 @@ export function resolveKnowledgeGraphConfig(options: ConfigResolutionOptions): K
   if (environmentShowLocators !== undefined) showSourceLocators = environmentShowLocators;
 
   return {
-    ...storagePaths,
+    ...subgraphStoragePaths(basePaths.rootDirectory, subgraph),
+    subgraph,
+    subgraphPinned: selected !== undefined,
     projectConfigPath: options.projectTrusted ? projectConfigPath : undefined,
     defaultSearchLimit,
     showSourceLocators,
     warnings,
   };
+}
+
+function subgraphStoragePaths(base: string, subgraph: string): StoragePaths {
+  const basePaths = makeStoragePaths(base);
+  return subgraph === "global" ? { ...basePaths, subgraphBaseDirectory: undefined } : {
+    ...makeStoragePaths(join(base, SUBGRAPHS_DIRECTORY, subgraph)),
+    subgraphBaseDirectory: base,
+    globalConfigPath: basePaths.globalConfigPath,
+  };
+}
+
+export function withSubgraph(config: KnowledgeGraphConfig, name: string): KnowledgeGraphConfig {
+  const subgraph = validateSubgraph(name);
+  return { ...config, ...subgraphStoragePaths(dirname(config.globalConfigPath), subgraph), subgraph };
+}
+
+/** Reserve a new graph name atomically; never take over an existing directory. */
+export function reserveSubgraphDirectory(config: KnowledgeGraphConfig): void {
+  const base = config.subgraphBaseDirectory;
+  if (base === undefined) throw new KnowledgeGraphConfigError("Cannot create the shared global graph as a subgraph.", "invalid_subgraph");
+  ensurePrivateDirectory(base);
+  ensurePrivateDirectory(join(base, SUBGRAPHS_DIRECTORY));
+  mkdirSync(config.rootDirectory, { mode: PRIVATE_DIRECTORY_MODE });
+  assertPrivateDirectory(config.rootDirectory);
+}
+
+export function subgraphExists(config: KnowledgeGraphConfig): boolean {
+  const base = config.subgraphBaseDirectory;
+  if (base !== undefined) {
+    if (!pathExists(base)) return false;
+    assertPrivateDirectory(base);
+    const container = join(base, SUBGRAPHS_DIRECTORY);
+    if (!pathExists(container)) return false;
+    assertPrivateDirectory(container);
+  }
+  if (!pathExists(config.rootDirectory)) return false;
+  assertPrivateDirectory(config.rootDirectory);
+  if (!pathExists(config.databasePath)) return false;
+  assertPrivateFile(config.databasePath);
+  return true;
+}
+
+export function validateSubgraph(value: unknown): string {
+  if (typeof value !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/u.test(value)) {
+    throw new KnowledgeGraphConfigError(
+      "Invalid knowledge subgraph. Use 1–64 lowercase ASCII letters, digits, or hyphens, starting with a letter or digit.",
+      "invalid_subgraph",
+    );
+  }
+  return value;
 }
 
 function readPreferences(
@@ -291,6 +360,10 @@ function readPreferences(
       } else {
         warnings.push(`${source}_config_show_source_locators_invalid`);
       }
+      continue;
+    }
+    if (key === "subgraph" && source === "project") {
+      preferences.subgraph = value;
       continue;
     }
     warnings.push(`${source}_config_unknown_field_ignored`);
